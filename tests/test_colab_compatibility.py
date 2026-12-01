@@ -170,6 +170,31 @@ def test_material_builder_forwards_colab_quota_flags(
     assert cmd[ckpt_idx + 1] == "huggingface:boltzgen/boltzgen-1:boltzgen1_diverse.ckpt"
 
 
+def _load_cell_helpers(
+    code_cells: list[dict], cell_index: int, extra_ns: dict | None = None
+) -> dict:
+    """Compile and execute top-level functions (and PRESET_TABLE) from a notebook cell."""
+    from typing import Any
+
+    cell_src = "".join(code_cells[cell_index]["source"])
+    cell_tree = ast.parse(cell_src)
+    func_nodes = [
+        node
+        for node in cell_tree.body
+        if isinstance(node, ast.FunctionDef)
+        or (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PRESET_TABLE"
+        )
+    ]
+    ns: dict = {"Path": Path, "subprocess": subprocess, "sys": sys, "yaml": yaml, "Any": Any}
+    if extra_ns:
+        ns.update(extra_ns)
+    exec(compile(ast.Module(body=func_nodes, type_ignores=[]), f"cell{cell_index + 1}_helpers", "exec"), ns)
+    return ns
+
+
 def test_colab_notebook_structure_syntax_and_dry_run(tmp_path: Path) -> None:
     """Validate Colab notebook JSON, AST syntax of all cells, and cyclic Zn 6-mer dry run."""
     assert NOTEBOOK_PATH.exists()
@@ -188,23 +213,10 @@ def test_colab_notebook_structure_syntax_and_dry_run(tmp_path: Path) -> None:
         ]
         ast.parse("".join(src_lines), filename=f"colab_cell_{idx + 1}.py")
 
-    # Execute function definitions from Cell 3 to verify config matches cyclic_AP_Zn_6mer.yaml
     cell3_src = "".join(code_cells[2]["source"])
-    cell3_tree = ast.parse(cell3_src)
-    func_nodes = [
-        node
-        for node in cell3_tree.body
-        if isinstance(node, ast.FunctionDef)
-        or (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "PRESET_TABLE"
-        )
-    ]
-    ns: dict = {"Path": Path, "subprocess": subprocess, "sys": sys, "yaml": yaml}
-    from typing import Any
-    ns["Any"] = Any
-    exec(compile(ast.Module(body=func_nodes, type_ignores=[]), "cell3_helpers", "exec"), ns)
+    assert "RAW_YAML_OVERRIDE" not in cell3_src
+
+    ns = _load_cell_helpers(code_cells, 2)
 
     cfg = ns["build_cyclic_material_config"](
         copies=6,
@@ -264,3 +276,292 @@ def test_colab_notebook_structure_syntax_and_dry_run(tmp_path: Path) -> None:
     assert len(proteins) == 6
     assert len(ligands) == 3
     assert all(lig["ligand"]["ccd"] == "ZN" for lig in ligands)
+
+
+def test_colab_notebook_double_tape_heteromer_and_yaml_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Validate double_tape heteromer config, YAML upload/path helpers, and runner cmd."""
+    import types
+
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    cell3_ns = _load_cell_helpers(code_cells, 2)
+    cell4_ns = _load_cell_helpers(code_cells, 3)
+
+    # 1. Built-in double_tape heteromer config + material_builder dry run
+    dt_cfg = cell3_ns["build_double_tape_material_config"](
+        copies=16,
+        peptide_length=9,
+        layer_dist=8.0,
+        strand_spacing=4.8,
+        antiparallel_prob=1.0,
+        spacing_noise=0.2,
+        twist_noise=5.0,
+        heteromer_counter_screen=True,
+        heteromer_charge_bias=3.5,
+        anti_correlation_strength=20.0,
+        anti_correlation_mode="exact",
+        anti_correlation_surface_only=True,
+        max_partner_identity=0.5,
+        max_surviving_designs=0,
+        double_tape_core_bias=3.0,
+        double_tape_aromatic_bias=2.8,
+        double_tape_polar_bias=0.0,
+        target_max_rmsd=4.0,
+        alternating_ala_constraints=True,
+        num_designs=10,
+        seqs_per_backbone=3,
+        max_target_candidates=10,
+        inverse_temp=0.5,
+        backbone_noise=0.2,
+        repetition_penalty=1.0,
+        background_unbias_strength=0.2,
+        top_p=0.9,
+        avoid_aa="CPGM",
+    )
+    assert dt_cfg["topology"] == "double_tape"
+    assert dt_cfg["heteromer_counter_screen"] is True
+    assert len(dt_cfg["asym_unit"]) == 2
+    assert dt_cfg["asym_unit"][0]["residue_constraints"][0]["position"] == "1,3,5,7,9"
+    assert dt_cfg["asym_unit"][0]["residue_constraints"][1]["position"] == "2,4,6,8"
+
+    with pytest.raises(ValueError, match="multiple of 4"):
+        cell3_ns["build_double_tape_material_config"](
+            copies=6,
+            peptide_length=9,
+            layer_dist=8.0,
+            strand_spacing=4.8,
+            antiparallel_prob=1.0,
+            spacing_noise=0.2,
+            twist_noise=5.0,
+            heteromer_counter_screen=True,
+            heteromer_charge_bias=3.5,
+            anti_correlation_strength=20.0,
+            anti_correlation_mode="exact",
+            anti_correlation_surface_only=True,
+            max_partner_identity=0.5,
+            max_surviving_designs=0,
+            double_tape_core_bias=3.0,
+            double_tape_aromatic_bias=2.8,
+            double_tape_polar_bias=0.0,
+            target_max_rmsd=4.0,
+            alternating_ala_constraints=True,
+            num_designs=10,
+            seqs_per_backbone=3,
+            max_target_candidates=10,
+            inverse_temp=0.5,
+            backbone_noise=0.2,
+            repetition_penalty=1.0,
+            background_unbias_strength=0.2,
+            top_p=0.9,
+            avoid_aa="CPGM",
+        )
+
+    dt_yaml = tmp_path / "double_tape_cfg.yaml"
+    dt_yaml.write_text(yaml.safe_dump(dt_cfg, sort_keys=False))
+    dt_out = tmp_path / "dt_out"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "material_builder.py"),
+            "--config",
+            str(dt_yaml),
+            "--output_dir",
+            str(dt_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Generated design spec" in proc.stdout
+    dt_spec = yaml.safe_load((dt_out / "material_spec.yaml").read_text())
+    dt_proteins = [e for e in dt_spec["entities"] if "protein" in e]
+    dt_ligands = [e for e in dt_spec["entities"] if "ligand" in e]
+    assert len(dt_proteins) == 16
+    assert len(dt_ligands) == 0
+    dt_layout = json.loads((dt_out / "material_layout.json").read_text())
+    assert dt_layout["topology"] == "double_tape"
+    assert dt_layout["heteromer_screening"]["enabled"] is True
+
+    # 2. YAML upload, parsing, and overrides using test_double_tape.yaml
+    sample_dt_bytes = (REPO_ROOT / "test_double_tape.yaml").read_bytes()
+    parsed_dt = cell3_ns["parse_material_yaml_bytes"](sample_dt_bytes, "test_double_tape.yaml")
+    preset_scout = cell3_ns["resolve_preset_settings"](
+        "Scout (10x3, fold=2, ~30m)", 10, 3, 2, 10
+    )
+
+    kept_cfg = cell3_ns["apply_yaml_overrides"](
+        parsed_dt,
+        preset_cfg=preset_scout,
+        preset_name="Scout (10x3, fold=2, ~30m)",
+        apply_preset=False,
+        counter_screen_override="auto (keep YAML)",
+    )
+    assert kept_cfg["num_designs"] == 20
+    assert kept_cfg["seqs_per_backbone"] == 5
+
+    scaled_hcs_cfg = cell3_ns["apply_yaml_overrides"](
+        parsed_dt,
+        preset_cfg=preset_scout,
+        preset_name="Scout (10x3, fold=2, ~30m)",
+        apply_preset=True,
+        counter_screen_override="heteromer (homomer controls)",
+    )
+    assert scaled_hcs_cfg["topology"] == "double_tape"
+    assert scaled_hcs_cfg["num_designs"] == 10
+    assert scaled_hcs_cfg["seqs_per_backbone"] == 3
+    assert scaled_hcs_cfg["max_target_candidates"] == 10
+    assert scaled_hcs_cfg["heteromer_counter_screen"] is True
+    assert scaled_hcs_cfg["ligand_counter_screen"] is False
+    assert len(scaled_hcs_cfg["asym_unit"]) == 2
+
+    scaled_yaml = tmp_path / "scaled_dt.yaml"
+    scaled_yaml.write_text(yaml.safe_dump(scaled_hcs_cfg, sort_keys=False))
+    scaled_out = tmp_path / "scaled_dt_out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "material_builder.py"),
+            "--config",
+            str(scaled_yaml),
+            "--output_dir",
+            str(scaled_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    scaled_layout = json.loads((scaled_out / "material_layout.json").read_text())
+    assert scaled_layout["heteromer_screening"]["enabled"] is True
+
+    # Guardrails: pre-expanded spec and mutually exclusive counter-screens
+    with pytest.raises(ValueError, match="pre-expanded"):
+        cell3_ns["parse_material_yaml_bytes"](
+            yaml.safe_dump({"entities": [{"protein": {"id": "A", "sequence": "AAA"}}]}).encode("utf-8")
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        cell3_ns["parse_material_yaml_bytes"](
+            yaml.safe_dump(
+                {"topology": "cyclic", "heteromer_counter_screen": True, "ligand_counter_screen": True}
+            ).encode("utf-8")
+        )
+
+    # Simulated Colab files.upload()
+    fake_files = types.SimpleNamespace(upload=lambda: {"test_double_tape.yaml": sample_dt_bytes})
+    fake_colab = types.SimpleNamespace(files=fake_files)
+    monkeypatch.setitem(sys.modules, "google", types.SimpleNamespace(colab=fake_colab))
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    uploaded_cfg, uploaded_name = cell3_ns["load_yaml_from_colab_or_path"](
+        "Upload .yaml file",
+        "",
+        in_colab=True,
+        repo_root=REPO_ROOT,
+        work_root=tmp_path,
+    )
+    assert uploaded_name == "test_double_tape.yaml"
+    assert uploaded_cfg["topology"] == "double_tape"
+
+    # 3. Runtime estimator: heteromer counter-screen (~2x candidates) > ligand counter-screen
+    t_lig = cell3_ns["estimate_t4_minutes"](
+        num_designs=10,
+        seqs_per_backbone=3,
+        fold_samples=2,
+        max_target_candidates=10,
+        ligand_counter_screen=True,
+        heteromer_counter_screen=False,
+    )
+    t_het = cell3_ns["estimate_t4_minutes"](
+        num_designs=10,
+        seqs_per_backbone=3,
+        fold_samples=2,
+        max_target_candidates=10,
+        ligand_counter_screen=False,
+        heteromer_counter_screen=True,
+    )
+    assert t_het > t_lig
+
+    # 4. Runner CLI builder forwards heteromer flags and preserves folding overrides with steps_override
+    cmd_full = cell4_ns["build_material_runner_cmd"](
+        repo_root=REPO_ROOT,
+        cfg_path=dt_yaml,
+        run_dir=dt_out,
+        fold_samples=2,
+        ligand_counter_screen=False,
+        heteromer_counter_screen=True,
+        max_target_candidates=10,
+        design_only=False,
+        resume_existing=True,
+        budget=20,
+        num_workers=2,
+        use_kernels="auto",
+        design_checkpoints=[],
+        cache_dir=tmp_path / "cache",
+    )
+    assert "--config" in cmd_full
+    assert "diffusion_samples=2" in cmd_full
+    assert "max_candidates=10" in cmd_full
+
+    seq_steps = [
+        "inverse_folding",
+        "filter_identity_pairs",
+        "folding",
+        "analysis",
+        "filter_target_candidates",
+        "prepare_counter_screens",
+        "counter_screen_folding",
+        "merge_counter_screen_metrics",
+        "filtering",
+    ]
+    cmd_seq = cell4_ns["build_material_runner_cmd"](
+        repo_root=REPO_ROOT,
+        cfg_path=dt_yaml,
+        run_dir=dt_out,
+        fold_samples=3,
+        ligand_counter_screen=False,
+        heteromer_counter_screen=True,
+        max_target_candidates=8,
+        design_only=False,
+        resume_existing=True,
+        budget=20,
+        num_workers=2,
+        use_kernels="auto",
+        design_checkpoints=[],
+        cache_dir=tmp_path / "cache",
+        steps_override=seq_steps,
+    )
+    assert "--steps" in cmd_seq
+    assert "filter_identity_pairs" in cmd_seq
+    assert "diffusion_samples=3" in cmd_seq
+    assert "max_candidates=8" in cmd_seq
+
+
+def test_colab_notebook_partner_sequence_extraction() -> None:
+    """Verify Cell 7 sequence helpers handle both homomers and 2-partner heteromers."""
+    import pandas as pd
+
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    cell7_ns = _load_cell_helpers(code_cells, 6, extra_ns={"pd": pd})
+
+    homomer_row = pd.Series({"designed_chain_sequence": "EEEELLLLKKKK"})
+    assert cell7_ns["extract_partner_sequences"](homomer_row) == ["EEEELLLLKKKK"]
+    assert cell7_ns["format_top_sequences"](homomer_row) == "EEEELLLLKKKK"
+
+    heteromer_row = pd.Series(
+        {
+            "designed_sequence_0": "YASASASAY",
+            "designed_sequence_1": "YASASASAY",
+            "designed_sequence_2": "WADADADAW",
+            "designed_sequence_3": "WADADADAW",
+            "designed_chain_sequence": "YASASASAY",
+        }
+    )
+    assert cell7_ns["extract_partner_sequences"](heteromer_row) == [
+        "YASASASAY",
+        "WADADADAW",
+    ]
+    assert (
+        cell7_ns["format_top_sequences"](heteromer_row)
+        == "A: YASASASAY | B: WADADADAW"
+    )
