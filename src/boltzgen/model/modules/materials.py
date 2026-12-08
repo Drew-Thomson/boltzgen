@@ -818,6 +818,57 @@ def resolve_anchor_residue_index(
     return int(sample.item())
 
 
+def _deflect_from_backbone(
+    u_dir: torch.Tensor, sidechain_vec: torch.Tensor | None
+) -> torch.Tensor:
+    r"""Deflect a unit direction off the backbone side of a residue.
+
+    ``'outward'``/``'auto'`` placement already refuses to displace a ligand back
+    through the helix backbone, by reasoning about the C_alpha -> C_beta vector.
+    ``'interface'`` placement had no such guard: it points straight at a
+    neighbouring chain's C_alpha (or along the ring tangent) regardless of which
+    face of the helix that crosses, so a ligand anchored to a residue whose
+    sidechain points away from the interface is aimed through its own backbone.
+
+    If ``u_dir`` opposes the sidechain direction
+    ($\hat{u}\cdot\hat{s} < 0$) the component along $\hat{s}$ is removed,
+    leaving the in-plane direction closest to the requested one:
+    $$\hat{u}' = \frac{\hat{u} - (\hat{u}\cdot\hat{s})\,\hat{s}}
+    {\lVert \hat{u} - (\hat{u}\cdot\hat{s})\,\hat{s} \rVert}$$
+
+    Parameters
+    ----------
+    u_dir : torch.Tensor
+        Unit direction of shape ``(3,)``.
+    sidechain_vec : torch.Tensor | None
+        Unnormalised C_alpha -> C_beta vector of shape ``(3,)``. When absent or
+        degenerate the direction is returned unchanged, since there is then no
+        evidence about which side the backbone lies on.
+
+    Returns
+    -------
+    torch.Tensor
+        Unit direction of shape ``(3,)``, equal to ``u_dir`` unless it pointed
+        into the backbone.
+    """
+    if sidechain_vec is None:
+        return u_dir
+    sc_norm = torch.norm(sidechain_vec)
+    if sc_norm <= 1e-4:
+        return u_dir
+    u_sc = sidechain_vec / sc_norm
+    cos_sim = torch.dot(u_dir, u_sc)
+    if cos_sim >= 0.0:
+        return u_dir
+    v_proj = u_dir - cos_sim * u_sc
+    proj_norm = torch.norm(v_proj)
+    if proj_norm <= 1e-4:
+        # u_dir is antiparallel to the sidechain: nothing in-plane survives, so
+        # fall back to the sidechain direction rather than aiming into the core.
+        return u_sc
+    return v_proj / proj_norm
+
+
 def compute_anchored_ligand_position(
     ca_coords: torch.Tensor,
     assembly_com: torch.Tensor,
@@ -902,11 +953,11 @@ def compute_anchored_ligand_position(
             if d_nbr > 1e-4:
                 u_dir = v_nbr / d_nbr
                 eff_dist = min(eff_dist, 0.5 * float(d_nbr.item()))
-                return ca_coords + eff_dist * u_dir
+                return ca_coords + _deflect_from_backbone(u_dir, sidechain_vec) * eff_dist
         v_tan = torch.linalg.cross(v_axis, u_radial)
         tan_norm = torch.norm(v_tan)
         u_dir = v_tan / tan_norm if tan_norm > 1e-4 else u_radial
-        return ca_coords + eff_dist * u_dir
+        return ca_coords + _deflect_from_backbone(u_dir, sidechain_vec) * eff_dist
 
     if mode == "inward":
         u_dir = -u_radial
@@ -1238,6 +1289,83 @@ def enforce_minimum_ligand_separation(
         if not violated:
             break
     return pos
+
+
+def symmetrize_non_axial_ligand_items(
+    items: list[dict],
+    ideal_coms: torch.Tensor,
+    ideal_rotations: torch.Tensor,
+    p_mean: torch.Tensor,
+    q_mean: torch.Tensor,
+    r_kabsch: torch.Tensor,
+    *,
+    is_antiparallel: bool = False,
+    asym_unit_size: int = 1,
+) -> None:
+    """Project every per-peptide ligand orbit onto its symmetry consensus, in place.
+
+    Groups ``items`` by ``(template_idx, instance_idx)`` -- the symmetry orbit a
+    per-peptide ligand belongs to -- and replaces each member's ``carried``
+    coordinates with the orbit-consistent position from
+    :func:`symmetrize_cyclic_ligand_positions`.
+
+    Call this **before** clash resolution and minimum separation, not after.
+    Those steps act on each ligand independently, so they look like they would
+    pull an orbit apart, but measured on a C6 Zn hexamer the orbit stays
+    symmetric to ~0.06 A either way -- the surrounding assembly is itself
+    symmetric, so every orbit member receives essentially the same
+    displacement. Re-projecting afterwards measured worse (0.093 A) and undid
+    the separation it was asked to enforce. Separation must have the last word.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Per-ligand state dicts carrying ``carried`` of shape ``(A_j, 3)``,
+        ``placement_idx``, ``template_idx`` and ``instance_idx``. Mutated in
+        place: only ``carried`` is written.
+    ideal_coms, ideal_rotations : torch.Tensor
+        Ideal ring COMs ``(N_chains, 3)`` and rotations ``(N_chains, 3, 3)``.
+    p_mean, q_mean : torch.Tensor
+        Current assembly COM and ideal lattice COM, each of shape ``(3,)``.
+    r_kabsch : torch.Tensor
+        Kabsch rotation from the current frame to the ideal frame, ``(3, 3)``.
+    is_antiparallel : bool, default=False
+        Whether alternating chains carry a 180 degree flip about local x.
+    asym_unit_size : int, default=1
+        Chains per asymmetric unit.
+    """
+    if len(items) < 2:
+        return
+
+    groups: dict[tuple[int, int], list[int]] = {}
+    for idx, item in enumerate(items):
+        key = (int(item["template_idx"]), int(item["instance_idx"]))
+        groups.setdefault(key, []).append(idx)
+
+    n_chains = ideal_coms.shape[0]
+    for group_indices in groups.values():
+        if len(group_indices) < 2:
+            continue
+        parent_indices = [items[i]["placement_idx"] for i in group_indices]
+        # Two ligands on one parent chain are not a symmetry orbit, and an
+        # out-of-range parent cannot be folded into the consensus frame.
+        if len(set(parent_indices)) != len(parent_indices):
+            continue
+        if any(p < 0 or p >= n_chains for p in parent_indices):
+            continue
+        symmetrized = symmetrize_cyclic_ligand_positions(
+            [items[i]["carried"] for i in group_indices],
+            parent_indices,
+            ideal_coms,
+            ideal_rotations,
+            p_mean,
+            q_mean,
+            r_kabsch,
+            is_antiparallel=is_antiparallel,
+            asym_unit_size=asym_unit_size,
+        )
+        for idx, coords in zip(group_indices, symmetrized):
+            items[idx]["carried"] = coords
 
 
 def symmetrize_cyclic_ligand_positions(

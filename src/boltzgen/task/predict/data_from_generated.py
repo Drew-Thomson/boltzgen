@@ -439,7 +439,6 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
             mol_names = mol_names - set(molecules.keys())
             if self.moldir is not None:
                 molecules.update(load_molecules(self.moldir, mol_names))
-            molecules.update(load_molecules(self.moldir, mol_names))
         except Exception as e:  # noqa: BLE001
             print(f"Molecule loading failed for {path} with error {e}. Skipping.")
             raise DataFetchException() from e

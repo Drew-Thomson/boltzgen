@@ -477,6 +477,17 @@ def expand_material_spec(
                 elif anchor_dir is None:
                     anchor_dir = "outward"
 
+                # Clearance keys, parsed exactly as the axial branch below does.
+                # Without these the guidance step falls back to its hard-coded
+                # 1.8 A / 3.5 A defaults, so `min_ligand_distance` and
+                # `min_protein_distance` set on an anchored ligand were silently
+                # ignored -- invisible whenever the spec happened to request the
+                # fallback value.
+                lig_min_dist = float(
+                    ligand.get("min_ligand_distance", ligand.get("min_distance", 3.5))
+                )
+                lig_min_prot_dist = float(ligand.get("min_protein_distance", 1.8))
+
                 records.append(
                     {
                         "asym_index": asym_index,
@@ -491,6 +502,9 @@ def expand_material_spec(
                         "anchor_residue": anchor_res,
                         "anchor_distance": anchor_dist,
                         "anchor_direction": anchor_dir,
+                        "min_distance": lig_min_dist,
+                        "min_ligand_distance": lig_min_dist,
+                        "min_protein_distance": lig_min_prot_dist,
                     }
                 )
         unit_records.append(unit_record)

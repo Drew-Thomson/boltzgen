@@ -495,7 +495,22 @@ class MergeCounterScreenMetrics(Task):
                     index=False,
                     float_format="%.5f",
                 )
-                frame = frame.loc[screened]
+                if screened.any():
+                    frame = frame.loc[screened]
+                else:
+                    # No design survived the pre-counter-screen gates. Dropping
+                    # every row here would rewrite the metrics CSV as a bare
+                    # header and silently destroy the whole run's results, so
+                    # keep the frame intact and let the filtering step rank the
+                    # un-contrasted designs instead.
+                    print(
+                        "Warning: no designs passed the counter-screen candidate "
+                        f"gates for {csv_path.name}; keeping all "
+                        f"{len(frame)} un-contrasted designs so the run still "
+                        "produces output. Contrast-based ranking metrics will be "
+                        "absent -- inspect initial_screen_ranked.csv to see which "
+                        "gate rejected everything."
+                    )
             frame.to_csv(csv_path, index=False, float_format="%.5f")
 
             if "piezo_e33_mean" in frame.columns and "sequence" in frame.columns:

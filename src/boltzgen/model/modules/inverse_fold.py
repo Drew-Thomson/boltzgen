@@ -22,6 +22,21 @@ BG_FREQ = torch.tensor(
 )
 
 
+# Pace & Scholtz (1998) experimental helix propensities, kcal/mol, relative to
+# alanine. Higher means a worse helix former: Pro (3.16) breaks helices, Gly
+# (1.00) is strongly destabilising, and the beta-branched residues (Ile, Thr,
+# Val) sit well above Ala/Leu/Arg/Met/Lys/Gln/Glu.
+# Ordered as const.canonical_tokens:
+# ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL
+HELIX_PROPENSITY_COST = torch.tensor(
+    [
+        0.00, 0.21, 0.65, 0.69, 0.68, 0.39, 0.40, 1.00, 0.61, 0.41,
+        0.21, 0.26, 0.24, 0.54, 3.16, 0.50, 0.66, 0.49, 0.53, 0.61,
+    ],
+    dtype=torch.float32,
+)
+
+
 def get_anti_correlation_weights(mode: str = "exact") -> Tensor:
     r"""Compute substitution penalty weights matrix for cross-partner anti-correlation.
 
@@ -545,12 +560,60 @@ class InverseFoldingEncoder(nn.Module):
 
         return node_attr, edge_attr
 
+    def _backbone_noise_mask(self, feats: Dict[str, Tensor]) -> Optional[Tensor]:
+        """Atoms that ``backbone_noise`` is allowed to perturb, shape ``(B, A)``.
+
+        ``backbone_noise`` is documented as noise "added to all backbone atoms
+        (N, CA, C, O)", and it exists to stop the sequence model over-reading
+        exact backbone geometry. Applying it to the whole all-atom tensor also
+        jitters ligand and metal coordinates, which blurs precisely the
+        metal-site geometry a coordinating sequence has to be chosen for.
+
+        Returns ``None`` when the features needed to identify protein backbone
+        atoms are absent, in which case the caller falls back to noising
+        everything, as before.
+        """
+        mask: Optional[Tensor] = None
+
+        if "backbone_mask" in feats:
+            bb = feats["backbone_mask"].bool()
+            if bb.dim() == 1:
+                bb = bb.unsqueeze(0)
+            mask = bb
+
+        # Restrict to protein atoms. This is what keeps noise off the metals
+        # even in a featurisation that carries no explicit backbone mask.
+        if "atom_to_token" in feats and "mol_type" in feats:
+            is_protein_token = (
+                feats["mol_type"] == const.chain_type_ids["PROTEIN"]
+            ).to(feats["atom_to_token"].dtype)
+            atom_is_protein = (
+                torch.bmm(
+                    feats["atom_to_token"].float(),
+                    is_protein_token.float().unsqueeze(-1),
+                ).squeeze(-1)
+                > 0.5
+            )
+            mask = atom_is_protein if mask is None else (mask & atom_is_protein)
+
+        return mask
+
     def forward(self, feats):
         noisy_coords = None
         if (not self.training) and self.backbone_noise > 0 and "coords" in feats:
-            noisy_coords = (
-                feats["coords"] + torch.randn_like(feats["coords"]) * self.backbone_noise
-            )
+            coords = feats["coords"]
+            noise = torch.randn_like(coords) * self.backbone_noise
+            noise_mask = self._backbone_noise_mask(feats)
+            if noise_mask is not None:
+                original_shape = noise.shape
+                flat = noise.view(original_shape[0], -1, 3)
+                n_atoms = min(flat.shape[1], noise_mask.shape[-1])
+                keep = torch.zeros(
+                    flat.shape[:2], dtype=torch.bool, device=flat.device
+                )
+                keep[:, :n_atoms] = noise_mask[:, :n_atoms]
+                noise = (flat * keep.unsqueeze(-1).to(flat.dtype)).view(original_shape)
+            noisy_coords = coords + noise
         edge_idx, valid_mask, bond = self.init_knn_graph(
             feats, noisy_coords=noisy_coords
         )
@@ -604,6 +667,8 @@ class InverseFoldingDecoder(nn.Module):
         top_p: float = 1.0,
         repetition_penalty: float = 0.0,
         aa_bias: str = "",
+        helix_propensity_bias: float = 0.0,
+        helix_bias_exempt: str = "",
         **kwargs, # old checkpoint compatibility
     ):
         super().__init__()
@@ -624,6 +689,18 @@ class InverseFoldingDecoder(nn.Module):
         self.num_res_type = const.num_tokens
         self.num_decoder_layers = num_decoder_layers
         self.inverse_fold_restriction = inverse_fold_restriction
+        # A non-positive temperature is a request for greedy decoding, not a
+        # divisor: 0.0 produced inf/nan and crashed torch.multinomial, and a
+        # negative value would invert the distribution. Both map to argmax,
+        # which is what ``sampling_temperature=None`` already means.
+        if sampling_temperature is not None and sampling_temperature <= 0.0:
+            warnings.warn(
+                f"sampling_temperature={sampling_temperature} is not positive; "
+                "decoding greedily (argmax) instead.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            sampling_temperature = None
         self.sampling_temperature = sampling_temperature
         self.tie_symmetric_sequences = tie_symmetric_sequences
         self.heteromer_anti_correlation = heteromer_anti_correlation or (anti_correlation_strength > 0.0)
@@ -646,6 +723,26 @@ class InverseFoldingDecoder(nn.Module):
         self.top_p = top_p
         self.repetition_penalty = repetition_penalty
         self.aa_bias = aa_bias
+        self.helix_propensity_bias = helix_propensity_bias
+        self.helix_bias_exempt = helix_bias_exempt
+        # Residues listed in helix_bias_exempt keep a zero helix-propensity
+        # penalty. His and Cys are mediocre helix formers (0.61 and 0.68
+        # kcal/mol), so an unqualified helix bias would suppress exactly the
+        # residues a metal-binding design needs at its coordination sites.
+        helix_cost = HELIX_PROPENSITY_COST.clone()
+        for letter in str(helix_bias_exempt or "").strip().upper():
+            token = const.prot_letter_to_token.get(letter)
+            if token in const.canonical_tokens:
+                helix_cost[const.canonical_tokens.index(token)] = 0.0
+            elif letter:
+                warnings.warn(
+                    f"Ignoring unrecognized amino acid {letter!r} in helix_bias_exempt.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        self.register_buffer(
+            "helix_propensity_cost", helix_cost, persistent=False
+        )
 
         self.decoder_layers = nn.ModuleList()
         self.inf = 10**6
@@ -788,6 +885,22 @@ class InverseFoldingDecoder(nn.Module):
             log_prior = torch.log(BG_FREQ.to(device=s.device))
             prior_offset = (log_prior - log_prior.mean()) * self.background_unbias_strength
             per_residue_mask -= prior_offset.unsqueeze(0)
+
+        if self.helix_propensity_bias > 0 and "ss_type" in feats:
+            # Push helix-conditioned positions toward residues that actually
+            # form helices. The structure trunk already consumes ss_type, but
+            # nothing told the sequence model that these positions are meant to
+            # be helical, so short designed peptides came back rich in Gly,
+            # Pro, beta-branched and aromatic residues and refolded as coil.
+            ss = feats["ss_type"][valid_mask]
+            is_helix = ss == const.ss_type_ids["HELIX"]
+            if is_helix.any():
+                cost = self.helix_propensity_cost.to(
+                    device=per_residue_mask.device, dtype=per_residue_mask.dtype
+                )
+                # Subtract a penalty proportional to the experimental helix
+                # propensity cost, in plain logit units.
+                per_residue_mask[is_helix] -= self.helix_propensity_bias * cost.unsqueeze(0)
 
         is_inward = None
         is_outward = None
@@ -1151,15 +1264,15 @@ class InverseFoldingDecoder(nn.Module):
                 combined_mask,
             )
 
-            # Sample from aggregated logits
-            pred_canonical = (
-                aggregated_logits[
-                    :,
-                    const.canonicals_offset : len(const.canonical_tokens)
-                    + const.canonicals_offset,
-                ]
-                + combined_mask
-            )
+            # Sample from aggregated logits.
+            # Model logits and design biases are kept separate so temperature
+            # can be applied to the model distribution only -- see below.
+            model_logits = aggregated_logits[
+                :,
+                const.canonicals_offset : len(const.canonical_tokens)
+                + const.canonicals_offset,
+            ]
+            design_bias = combined_mask
 
             # Windowed repetition penalty: penalize consecutive identical residues (|r - r'| == 1)
             # while allowing alternating amphipathic patterns (i, i+2)
@@ -1173,12 +1286,29 @@ class InverseFoldingDecoder(nn.Module):
                             rep_pen[sampled_by_chain_res[(c, neighbor_r)]] += self.repetition_penalty
                 if len(positions) > 0:
                     rep_pen = rep_pen / len(positions)
-                pred_canonical = pred_canonical - rep_pen[None]
+                design_bias = design_bias - rep_pen[None]
+
+            # ``pred_canonical`` is the un-tempered sum, used for greedy decoding
+            # and kept for the returned logits.
+            pred_canonical = model_logits + design_bias
 
             if self.sampling_temperature is None:
                 ids_canonical = torch.argmax(pred_canonical, dim=-1)
             else:
-                probs = F.softmax(pred_canonical / self.sampling_temperature, dim=-1)
+                # Apply temperature to the model logits only, then add the
+                # design biases in plain logit units:
+                #     softmax(logits / T + bias)
+                # rather than softmax((logits + bias) / T).
+                # Under the latter, every bias (aa_bias, repetition_penalty,
+                # background_unbias_strength, the double_tape_* terms, per-residue
+                # weight constraints and anti_correlation_strength) was silently
+                # divided by T, so at the typical inverse_temp of 0.15 a nominal
+                # bias of 1.0 acted as 6.67 logits and its strength changed
+                # whenever the temperature changed. Hard blocks are -inf and are
+                # unaffected by either arrangement.
+                probs = F.softmax(
+                    model_logits / self.sampling_temperature + design_bias, dim=-1
+                )
                 if self.top_p < 1.0:
                     sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
                     cum_probs = torch.cumsum(sorted_probs, dim=-1)

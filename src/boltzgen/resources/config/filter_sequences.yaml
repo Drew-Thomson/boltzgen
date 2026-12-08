@@ -1,0 +1,15 @@
+_target_: boltzgen.task.analyze.filter_sequences.FilterSequences
+
+design_dir: null
+
+# Peptide-likeness thresholds. All null (disabled) by default: the step is
+# inert unless a cutoff is requested. See task/analyze/peptide_metrics.py.
+max_helix_propensity_cost: null   # kcal/mol per residue; ~0.25 is a good helix, ~0.45 is not
+max_interior_proline: null        # prolines away from the termini
+max_helix_breakers: null          # Gly + Pro count
+min_hydrophobic_moment: null      # Eisenberg amphipathicity at helical periodicity
+max_aromatic_fraction: null       # F/W/Y/H fraction
+max_gravy: null                   # Kyte-Doolittle mean hydropathy
+
+rejected_subdir: rejected_sequences
+min_surviving: 1                  # below this, keep everything rather than empty the run

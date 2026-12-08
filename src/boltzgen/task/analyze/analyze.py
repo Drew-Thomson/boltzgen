@@ -54,6 +54,37 @@ from boltzgen.data.data import Structure
 from boltzgen.data.write.mmcif import to_mmcif
 
 
+def designed_cysteine_mask(feat: dict) -> torch.Tensor:
+    """Boolean token mask selecting cysteines among the designed residues.
+
+    Parameters
+    ----------
+    feat : dict
+        Feature dict carrying ``res_type`` of shape ``(N, V)``, and
+        ``design_mask`` and ``token_pad_mask`` of shape ``(N,)``.
+
+    Returns
+    -------
+    torch.Tensor
+        Boolean mask of shape ``(N,)``.
+
+    Notes
+    -----
+    The parentheses matter. This was originally written inline as
+    ``argmax(res_type) == const.token_ids["CYS"] & feat["design_mask"]``, but
+    ``&`` binds tighter than ``==`` in Python, so it evaluated as
+    ``argmax(res_type) == (6 & design_mask)``. Since ``6 & 0 == 0`` and
+    ``6 & 1 == 0``, that is ``argmax(res_type) == 0`` for every residue:
+    it selected the ``<pad>`` token rather than cysteine, and ignored the
+    design mask entirely.
+    """
+    return (
+        (torch.argmax(feat["res_type"], dim=-1) == const.token_ids["CYS"])
+        & feat["design_mask"].bool()
+        & feat["token_pad_mask"].bool()
+    )
+
+
 class Analyze(Task):
     """
     The Analyze step of the BoltzGen pipeline.
@@ -897,10 +928,7 @@ class Analyze(Task):
 
         # Count free Cysteines
         if self.free_cys:
-            cysteine_mask = (
-                torch.argmax(feat["res_type"], dim=-1)
-                == const.token_ids["CYS"] & feat["design_mask"]
-            )
+            cysteine_mask = designed_cysteine_mask(feat)
             cysteine_sulfur_indices = (
                 torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)[cysteine_mask]
                 + const.ref_atoms["CYS"].index("SG")
@@ -1126,11 +1154,28 @@ class Analyze(Task):
             if des_refold_cif_path is not None:
                 des_refold_cif_path.unlink(missing_ok=True)
 
-            # Compute sequence based hydrophobicity
+            # Compute sequence based hydrophobicity.
+            # design_chain_seq is a single chain; design_seq is every designed
+            # residue across all chains concatenated. calc_hydrophobicity is an
+            # RP-HPLC retention model whose apply_length_weight term is only
+            # calibrated up to ~20 residues, so for a multi-chain assembly the
+            # per-chain value is the meaningful one and filters should use it.
             metrics["design_chain_hydrophobicity"] = calc_hydrophobicity(
                 design_chain_seq
             )
             metrics["design_hydrophobicity"] = calc_hydrophobicity(design_seq)
+
+            # Peptide-level sequence quality. Computed per chain because every
+            # one of these is an intensive per-residue quantity; concatenating
+            # an assembly makes the counts uninterpretable.
+            try:
+                from boltzgen.task.analyze.peptide_metrics import (
+                    compute_peptide_metrics,
+                )
+
+                metrics.update(compute_peptide_metrics(design_chain_seq))
+            except Exception as pep_err:
+                print(f"Peptide sequence metrics failed for {path}: {pep_err}")
 
             # delta sasa for refolded
             if self.delta_sasa_refolded:
@@ -1243,7 +1288,16 @@ class Analyze(Task):
                 )
 
                 ss_cond = feat["ss_type"][design_mask] if "ss_type" in feat else None
-                metrics.update(compute_refolded_ss_metrics(bb_out, ss_cond))
+                # Run DSSP per designed chain, as the design-side path above
+                # already does, so chain junctions do not fabricate H-bonds.
+                ss_chain_ids = (
+                    feat["asym_id"][design_mask] if "asym_id" in feat else None
+                )
+                metrics.update(
+                    compute_refolded_ss_metrics(
+                        bb_out, ss_cond, chain_ids=ss_chain_ids
+                    )
+                )
             except Exception as ss_err:
                 print(f"Refolded DSSP failed for {path}: {ss_err}")
 
@@ -1590,7 +1644,14 @@ class Analyze(Task):
                             if not has_two_chain_asym_unit or two_chain_metrics is None:
                                 metrics["lattice_rmsd_refolded"] = rmsd
                                 metrics["neg_lattice_rmsd_refolded"] = -rmsd
-                                metrics["bb_rmsd"] = rmsd
+                                # Do NOT overwrite ``bb_rmsd`` here. It is produced by
+                                # get_fold_metrics(prefix="bb_") as a strict,
+                                # chain-identity-preserving backbone RMSD, whereas
+                                # ``rmsd`` is the chain-order-independent lattice RMSD.
+                                # Clobbering made Filter's ``global_rmsd`` and
+                                # ``local_rmsd`` the same number, so one quantity was
+                                # filtered twice and weighted three times in ranking.
+                                metrics["bb_rmsd_chain_order_independent"] = rmsd
                                 if "rmsd_design" in metrics and rmsd < metrics["rmsd_design"]:
                                     metrics["rmsd_design"] = rmsd
                         

@@ -360,6 +360,13 @@ def test_ligand_counter_screen_composes_with_cyclic_symmetry_and_soft_ranks(tmp_
     assert filter_task.cyclic_ligand_preset is True
     assert set(filter_task.metrics) == {
         "holo_apo_rmsd",
+        # The holo-vs-apo confidence contrasts. These are produced by
+        # merge_counter_screen_metrics and were previously ranked by nothing,
+        # leaving raw holo_apo_rmsd as the only apo-aware signal -- a distance
+        # that is equally large for a genuine metal-driven switch and for a
+        # failed apo prediction.
+        "delta_complex_plddt_vs_apo",
+        "delta_protein_iptm_vs_apo",
         "complex_plddt",
         "ligand_iptm",
         "mean_ligand_plddt",

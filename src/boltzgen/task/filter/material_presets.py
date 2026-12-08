@@ -68,9 +68,23 @@ def ligand_counter_screen_filtering_overrides() -> dict[str, Any]:
     conformational change (``holo_apo_rmsd``) and holo model quality
     (``complex_plddt``, ``ligand_iptm``, ``mean_ligand_plddt``) without
     penalizing unfolded/weakly folded apo states or template RMSD.
+
+    The ``delta_*_vs_apo`` contrasts are produced by
+    ``merge_counter_screen_metrics`` but were previously ranked by nothing, so
+    the only apo-aware signal was raw ``holo_apo_rmsd`` -- a bare distance that
+    is equally large whether the peptide genuinely reorganises on metal binding
+    or the apo prediction simply failed. The confidence deltas say which:
+    ``delta_complex_plddt_vs_apo`` is positive exactly when the holo state is
+    better resolved than the apo one, which is the definition of a
+    metal-responsive design. Ranking is worst-rank-across-metrics, so only the
+    two most robust contrasts are included; adding more would make the ranking
+    stricter and noisier rather than sharper. Columns absent from the frame are
+    skipped by ``Filter.sort_df``, so this stays inert without a counter-screen.
     """
     return {
         "holo_apo_rmsd": 1,
+        "delta_complex_plddt_vs_apo": 1,
+        "delta_protein_iptm_vs_apo": 2,
         "complex_plddt": 2,
         "ligand_iptm": 2,
         "mean_ligand_plddt": 2,
@@ -200,7 +214,10 @@ def format_additional_filters(
         filters.extend([
             "{feature: outward_aromatic_fraction, "
             "lower_is_better: True, threshold: 0.25}",
-            "{feature: design_hydrophobicity, lower_is_better: True, threshold: 28.0}",
+            # Per-chain, not the whole-assembly concatenation: calc_hydrophobicity
+            # applies a length weight that collapses to ~0.27 for a 120-residue
+            # concatenation, making design_hydrophobicity meaningless here.
+            "{feature: design_chain_hydrophobicity, lower_is_better: True, threshold: 28.0}",
             "{feature: THR_fraction, lower_is_better: False, threshold: 0.11}",
         ])
 

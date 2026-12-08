@@ -2153,47 +2153,16 @@ class AtomDiffusion(Module):
                                 # ligands sharing a template/instance slot so inverse folding sees
                                 # equivalent metal microenvironments across symmetric copies.
                                 if topology == "cyclic" and len(non_axial_items) >= 2:
-                                    grouped_non_axial: dict[tuple[int, int], list[int]] = {}
-                                    for idx_na, item in enumerate(non_axial_items):
-                                        g_key = (
-                                            item["template_idx"],
-                                            item["instance_idx"],
-                                        )
-                                        grouped_non_axial.setdefault(g_key, []).append(
-                                            idx_na
-                                        )
-                                    for group_indices in grouped_non_axial.values():
-                                        if len(group_indices) < 2:
-                                            continue
-                                        p_idxs = [
-                                            non_axial_items[idx_na]["placement_idx"]
-                                            for idx_na in group_indices
-                                        ]
-                                        if len(set(p_idxs)) != len(p_idxs):
-                                            continue
-                                        if any(
-                                            p_i < 0 or p_i >= ideal_coms.shape[0]
-                                            for p_i in p_idxs
-                                        ):
-                                            continue
-                                        sym_list = materials.symmetrize_cyclic_ligand_positions(
-                                            [
-                                                non_axial_items[idx_na]["carried"]
-                                                for idx_na in group_indices
-                                            ],
-                                            p_idxs,
-                                            ideal_coms,
-                                            ideal_rotations,
-                                            P_mean,
-                                            Q_mean,
-                                            R_kabsch,
-                                            is_antiparallel=is_anti,
-                                            asym_unit_size=asym_unit_size,
-                                        )
-                                        for idx_na, sym_coords in zip(
-                                            group_indices, sym_list
-                                        ):
-                                            non_axial_items[idx_na]["carried"] = sym_coords
+                                    materials.symmetrize_non_axial_ligand_items(
+                                        non_axial_items,
+                                        ideal_coms,
+                                        ideal_rotations,
+                                        P_mean,
+                                        Q_mean,
+                                        R_kabsch,
+                                        is_antiparallel=is_anti,
+                                        asym_unit_size=asym_unit_size,
+                                    )
 
                                 # Always resolve backbone-metal clashes for non-axial ligands
                                 for item in non_axial_items:
@@ -2227,6 +2196,19 @@ class AtomDiffusion(Module):
                                         delta_com = sep_coms[idx_na] - na_coms[idx_na]
                                         item["carried"] = item["carried"] + delta_com
 
+                                # NOTE: do not re-symmetrise here. Clash resolution
+                                # and separation above move each ligand
+                                # independently, so in principle they pull a
+                                # symmetry orbit apart -- but measured on a C6 Zn
+                                # hexamer the orbit stays symmetric to ~0.06 A
+                                # regardless, because the surrounding assembly is
+                                # itself symmetric and each ligand receives
+                                # essentially the same displacement. Re-projecting
+                                # afterwards measured *worse* (0.093 A) and pulled the
+                                # closest pair back to 13.93 A under a 14.0 A
+                                # separation request, violating the constraint that
+                                # had just been enforced. The separation step must
+                                # therefore have the last word.
                                 for item in non_axial_items:
                                     atom_coords_denoised[
                                         batch_idx, item["ligand_indices"]

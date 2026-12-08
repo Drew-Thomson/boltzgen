@@ -70,6 +70,7 @@ main_script = project_root / "resources/main.py"
 step_names = [
     "design",
     "inverse_folding",
+    "filter_sequences",
     "filter_identity_pairs",
     "design_folding",
     "folding",
@@ -393,6 +394,62 @@ def add_configure_arguments(
         type=float,
         default=1.0,
         help="Nucleus sampling threshold for inverse folding (default: 1.0 = disabled)",
+    )
+    p.add_argument(
+        "--max_helix_propensity_cost",
+        "--max-helix-propensity-cost",
+        type=float,
+        default=None,
+        help="Reject designs whose mean Pace & Scholtz helix propensity cost "
+        "(kcal/mol per residue) exceeds this, before folding. A canonical "
+        "designed helical peptide is near 0.25. Cheap triage: rejecting a "
+        "sequence costs nothing, folding one costs a GPU-minute.",
+    )
+    p.add_argument(
+        "--max_interior_proline",
+        "--max-interior-proline",
+        type=int,
+        default=None,
+        help="Reject designs with more than this many prolines away from the "
+        "termini, before folding.",
+    )
+    p.add_argument(
+        "--min_hydrophobic_moment",
+        "--min-hydrophobic-moment",
+        type=float,
+        default=None,
+        help="Reject designs whose Eisenberg hydrophobic moment at helical "
+        "periodicity falls below this, before folding. A helical bundle needs "
+        "an amphipathic face.",
+    )
+    p.add_argument(
+        "--helix_propensity_bias",
+        "--helix-propensity-bias",
+        type=float,
+        default=0.0,
+        help="Bias inverse folding toward helix-forming residues at positions "
+        "conditioned as helix (secondary_structure: H). Scales the Pace & Scholtz "
+        "experimental helix propensity cost, in logit units: at 1.0 proline is "
+        "penalised by 3.16 and glycine by 1.0 logits relative to alanine. "
+        "0 disables (default). Measured dose-response on a C6 Zn hexamer "
+        "(48 sequences per arm, identical backbones): mean helix cost "
+        "0.331 / 0.307 / 0.293 / 0.267 at bias 0 / 1.5 / 4 / 8. Useful range "
+        "is roughly 1.5-4: alanine has zero propensity cost, so a large bias "
+        "collapses sequences toward poly-alanine, and above 4 the hydrophobic "
+        "moment degrades (0.376 -> 0.340 from bias 0 to 8) -- a better helix "
+        "but a worse amphipathic bundle. Pair it with "
+        "--min_hydrophobic_moment, which rejects exactly that failure.",
+    )
+    p.add_argument(
+        "--helix_bias_exempt",
+        "--helix-bias-exempt",
+        type=str,
+        default=None,
+        help="One-letter amino acids exempted from --helix_propensity_bias "
+        "(e.g. 'HCDEM'). Metal-coordinating residues are poor helix formers, so "
+        "exempting them keeps the helix bias from suppressing coordination sites. "
+        "Defaults to the metal-coordinating set when the design contains a metal "
+        "ligand.",
     )
     p.add_argument(
         "--repetition_penalty",
@@ -1489,6 +1546,31 @@ class BinderDesignPipeline:
                     )
                 )
 
+                # Cheap sequence triage before the expensive folding step.
+                # Only scheduled when a threshold is actually requested, so the
+                # default pipeline is unchanged.
+                sequence_screen_args = [f"design_dir={output_dir}"]
+                for cli_name, cfg_name in (
+                    ("max_helix_propensity_cost", "max_helix_propensity_cost"),
+                    ("max_interior_proline", "max_interior_proline"),
+                    ("min_hydrophobic_moment", "min_hydrophobic_moment"),
+                ):
+                    value = getattr(args, cli_name, None)
+                    if value is not None:
+                        sequence_screen_args.append(f"{cfg_name}={value}")
+                if (
+                    len(sequence_screen_args) > 1
+                    or config_args_by_step["filter_sequences"]
+                ):
+                    self.steps.append(
+                        PipelineStep(
+                            name="filter_sequences",
+                            config_path=args.config_dir / "filter_sequences.yaml",
+                            args=sequence_screen_args
+                            + config_args_by_step["filter_sequences"],
+                        )
+                    )
+
         if args.heteromer_counter_screen and not args.skip_inverse_folding:
             source_dir = output_dir
             if len(args.design_spec) != 1:
@@ -1979,6 +2061,16 @@ def _inverse_fold_bias_args(
 def _inverse_fold_diversity_args(args: argparse.Namespace) -> List[str]:
     """Hydra overrides for the inverse folding diversity options (only non-default)."""
     out = []
+    if getattr(args, "helix_propensity_bias", 0.0) > 0.0:
+        out.append(
+            "override.inverse_fold_args.helix_propensity_bias="
+            f"{args.helix_propensity_bias}"
+        )
+        exempt = getattr(args, "helix_bias_exempt", None)
+        if exempt:
+            out.append(
+                f"override.inverse_fold_args.helix_bias_exempt={exempt}"
+            )
     if getattr(args, "backbone_noise", 0.0) > 0.0:
         out.append(f"override.inverse_fold_args.backbone_noise={args.backbone_noise}")
     if getattr(args, "background_unbias_strength", 0.0) > 0.0:

@@ -168,6 +168,11 @@ def main():
     parser.add_argument("--seqs_per_backbone", type=int, default=1, help="Number of sequences to generate per structural backbone")
     parser.add_argument("--avoid_aa", type=str, default=None, help="String of amino acids to completely avoid (e.g. 'CWP'); pass '' to explicitly allow Cysteine")
     parser.add_argument("--aa_bias", type=str, default="", help="Amino acid bias string for ProteinMPNN (e.g. 'T:1.0,S:0.5,V:-0.5,I:-0.5')")
+    parser.add_argument("--helix_propensity_bias", type=float, default=0.0, help="Bias inverse folding toward helix-forming residues at positions conditioned as helix. Scales the Pace & Scholtz helix propensity cost in logit units (try 1.0-2.0); 0 disables")
+    parser.add_argument("--max_helix_propensity_cost", type=float, default=None, help="Reject designs above this mean Pace & Scholtz helix propensity cost (kcal/mol per residue) BEFORE folding. ~0.25 is a canonical helical peptide; measured designs average 0.45")
+    parser.add_argument("--max_interior_proline", type=int, default=None, help="Reject designs with more than this many non-terminal prolines before folding")
+    parser.add_argument("--min_hydrophobic_moment", type=float, default=None, help="Reject designs below this Eisenberg hydrophobic moment (helical periodicity) before folding")
+    parser.add_argument("--helix_bias_exempt", type=str, default=None, help="One-letter amino acids exempt from --helix_propensity_bias (default: 'HCDEM' when the design contains a metal ligand, so coordination residues are not suppressed)")
     parser.add_argument("--ligand_inclusion_bias", type=float, default=0.0, help="Strength of the inward centripetal force for ligands during diffusion (default: 0.0)")
     parser.add_argument("--ligand_anchor_residue", type=str, default=None, help="Optional residue index (1-indexed) or 'random' to anchor non-axial ligands to parent protein (default: None = disabled/rigid carry)")
     parser.add_argument("--ligand_anchor_distance", type=float, default=4.0, help="Distance in Angstroms from C_alpha for anchored ligand (default: 4.0)")
@@ -862,6 +867,19 @@ def main():
             cmd.extend(["--top_p", str(args.top_p)])
         if getattr(args, "repetition_penalty", 0.0) > 0.0:
             cmd.extend(["--repetition_penalty", str(args.repetition_penalty)])
+        if getattr(args, "helix_propensity_bias", 0.0) > 0.0:
+            cmd.extend(
+                ["--helix_propensity_bias", str(args.helix_propensity_bias)]
+            )
+        # Pre-folding sequence triage thresholds.
+        for flag in (
+            "max_helix_propensity_cost",
+            "max_interior_proline",
+            "min_hydrophobic_moment",
+        ):
+            value = getattr(args, flag, None)
+            if value is not None:
+                cmd.extend([f"--{flag}", str(value)])
 
         # Only pass standalone topology metrics_override when no counter-screen preset owns ranking
         if not args.heteromer_counter_screen and not args.ligand_counter_screen:
@@ -875,11 +893,16 @@ def main():
             is_heteromer=is_heteromer_assembly,
             enable_composition_filters=getattr(args, "filter_composition", False),
         )
-        if additional_filters_override is not None and not getattr(args, "min_ligand_distance", None):
+        if additional_filters_override is not None:
             cmd.extend(["--config", "filtering", additional_filters_override])
 
         # Metal-bearing assemblies allow Cysteine by default unless user explicitly specifies avoid_aa
-        metal_ccds = {"ZN", "CU", "CU1", "FE", "FE2", "CO", "NI", "MN", "MG", "CA", "CD", "HG"}
+        metal_ccds = {
+            "ZN", "CU", "CU1", "CU2", "FE", "FE2", "CO", "NI", "MN", "MG", "CA",
+            "CD", "HG", "AG", "AU", "PT", "PB", "PD", "RU", "MO", "W", "V", "CR",
+            "SR", "BA", "K", "NA", "LI", "AL", "GA", "IN", "TB", "EU", "GD", "YB",
+            "SM", "LA", "CE", "ND", "HO", "ER", "LU",
+        }
         has_metal_ligand = any(
             str(item.get("type", "protein")).lower() == "ligand"
             and str(item.get("ccd", "")).strip().upper() in metal_ccds
@@ -889,6 +912,16 @@ def main():
             cmd.extend(["--inverse_fold_avoid", args.avoid_aa])
         elif has_metal_ligand:
             cmd.extend(["--inverse_fold_avoid", ""])
+
+        # His and Cys are poor helix formers, so an unqualified helix-propensity
+        # bias would suppress exactly the residues a metal site needs. Exempt the
+        # coordinating set by default whenever the design carries a metal.
+        if getattr(args, "helix_propensity_bias", 0.0) > 0.0:
+            helix_exempt = getattr(args, "helix_bias_exempt", None)
+            if helix_exempt is None and has_metal_ligand:
+                helix_exempt = "HCDEM"
+            if helix_exempt:
+                cmd.extend(["--helix_bias_exempt", helix_exempt])
 
         if args.aa_bias:
             cmd.extend(

@@ -37,6 +37,45 @@ def load_candidate_ids(path: Path) -> list[str]:
     return [str(i) for i in json.loads(path.read_text())["candidate_ids"]]
 
 
+def target_rmsd_column(frame: pd.DataFrame, topology: Optional[str]) -> str:
+    """Name of the column :func:`target_rmsd` resolves to.
+
+    Reported alongside the threshold so it is obvious which quantity a cutoff
+    is being compared against. These columns are on very different scales: a
+    per-step or per-chain RMSD is a few Angstrom, whereas
+    ``lattice_rmsd_refolded`` is a whole-assembly deviation that for a six-chain
+    ring routinely runs to 10-20 A. A monomer-designability threshold of 2-5 A
+    applied to the latter rejects everything.
+    """
+    if (
+        topology == "double_tape"
+        and "local_step_rmsd" in frame
+        and frame["local_step_rmsd"].notna().any()
+    ):
+        return "local_step_rmsd"
+    if (
+        topology == "double_tape"
+        and "lattice_rmsd_geom" in frame
+        and frame["lattice_rmsd_geom"].notna().any()
+    ):
+        return "lattice_rmsd_geom"
+    if (
+        topology == "double_tape"
+        and "local_double_tape_rmsd" in frame
+        and frame["local_double_tape_rmsd"].notna().any()
+    ):
+        return "local_double_tape_rmsd"
+    if "neg_lattice_rmsd_refolded" in frame and (
+        frame["neg_lattice_rmsd_refolded"].fillna(0) != 0
+    ).any():
+        return "lattice_rmsd_refolded"
+    if "bb_rmsd" in frame:
+        return "bb_rmsd"
+    if "rmsd" in frame:
+        return "rmsd"
+    return "<none>"
+
+
 def target_rmsd(frame: pd.DataFrame, topology: Optional[str]) -> pd.Series:
     """Per-design structural deviation (lower is better) for the target fold."""
     if (
@@ -234,8 +273,24 @@ class FilterTargetCandidates(Task):
         effective_max_rmsd = self._effective_max_rmsd(frame)
         if effective_max_rmsd is not None:
             rmsd = target_rmsd(frame, self.topology)
+            rmsd_col = target_rmsd_column(frame, self.topology)
             m_gate = (rmsd <= effective_max_rmsd).fillna(False)
-            gate_counts[f"rmsd<={effective_max_rmsd:g}"] = int(m_gate.sum())
+            # Name the column, not just "rmsd": a threshold meant for a
+            # per-chain deviation behaves very differently against a
+            # whole-assembly lattice RMSD.
+            gate_counts[f"{rmsd_col}<={effective_max_rmsd:g}"] = int(m_gate.sum())
+            if not m_gate.any() and rmsd.notna().any():
+                message = (
+                    f"WARNING: no design has {rmsd_col} <= {effective_max_rmsd:g} "
+                    f"(observed range {rmsd.min():.2f}-{rmsd.max():.2f} A)."
+                )
+                if rmsd_col in ("lattice_rmsd_refolded", "bb_rmsd"):
+                    message += (
+                        f" {rmsd_col} is a whole-assembly deviation for"
+                        " multi-chain materials, so monomer-designability"
+                        " thresholds (2-5 A) are not appropriate for it."
+                    )
+                print(message)
             passed &= m_gate
 
         if self.min_complex_plddt is not None and float(self.min_complex_plddt) > 0.0:
@@ -356,9 +411,24 @@ class FilterTargetCandidates(Task):
             f"max_candidates={self.max_candidates})"
         )
         if not ids:
-            logger.warning(
-                "No target designs passed the structural thresholds; skipping counter-screens."
+            # Name the limiting gate(s). A run that silently yields nothing is
+            # the single most confusing failure mode of this pipeline, so say
+            # exactly which threshold rejected everything.
+            if gate_counts:
+                worst = min(gate_counts.values())
+                blocking = [k for k, v in gate_counts.items() if v == worst]
+                detail = (
+                    f" Most restrictive gate(s): {', '.join(blocking)} "
+                    f"({worst}/{len(frame)} designs passed)."
+                )
+            else:
+                detail = ""
+            message = (
+                "No target designs passed the structural thresholds; "
+                "skipping counter-screens." + detail
             )
+            logger.warning(message)
+            print(f"WARNING: {message}")
         (self.design_dir / CANDIDATES_FILENAME).write_text(
             json.dumps(
                 {

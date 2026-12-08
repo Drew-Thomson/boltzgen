@@ -220,8 +220,13 @@ def test_format_additional_filters_composition() -> None:
     active = format_additional_filters("double_tape", enable_composition_filters=True)
     assert active is not None
     assert "outward_aromatic_fraction" in active
-    assert "design_hydrophobicity" in active
     assert "THR_fraction" in active
+    # Must gate on the per-chain value. calc_hydrophobicity applies a length
+    # weight that is only calibrated to ~20 residues, so the whole-assembly
+    # ``design_hydrophobicity`` (every designed residue concatenated) is not a
+    # meaningful quantity to threshold.
+    assert "design_chain_hydrophobicity" in active
+    assert "{feature: design_hydrophobicity," not in active
 
 
 def test_filter_sort_df_penalizes_failed_alternation_ratio() -> None:
